@@ -14,7 +14,7 @@ from typing import Callable
 
 import requests
 
-from .sidecar import build_sidecar, ensure_video_sidecar
+from .sidecar import build_sidecar, ensure_video_sidecar, refresh_video_sidecar
 from .store import MediaWatchStore
 from .summary import DEFAULT_GEMINI_MODEL, GeminiSummaryProvider
 from .youtube_api import YouTubeDataClient
@@ -22,6 +22,7 @@ from .youtube_api import YouTubeDataClient
 ENSURE_PATH = "/v1/youtube/videos/ensure"
 INSPECT_PATH = "/v1/youtube/videos/inspect"
 SUMMARY_PATH = "/v1/youtube/videos/summary"
+LEGACY_REFRESH_PATH = "/v1/youtube:refresh"
 MAX_REQUEST_BYTES = 4096
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LOGGER = logging.getLogger("media_watch.youtube_sidecar_http")
@@ -117,6 +118,10 @@ class YouTubeSidecarBridge:
 
     def post(self, path: str, payload: object) -> BridgeResponse:
         try:
+            if path == LEGACY_REFRESH_PATH:
+                if not isinstance(payload, dict) or set(payload) != {"video"}:
+                    raise BridgeError(HTTPStatus.BAD_REQUEST, "invalid_request", "Request body must contain only video")
+                return BridgeResponse(HTTPStatus.OK, self._refresh(self._video_id({"video_id": payload["video"]})))
             video_id = self._video_id(payload)
             if path == ENSURE_PATH:
                 return BridgeResponse(HTTPStatus.OK, self._ensure(video_id))
@@ -184,6 +189,18 @@ class YouTubeSidecarBridge:
                 ) from None
         self._log_result(path=ENSURE_PATH, status=HTTPStatus.OK, code="ok", video_id=video_id)
         return payload
+
+    def _refresh(self, video_id: str) -> dict:
+        with self._mutation_lock:
+            client = self.metadata_client_factory()
+            if client is None:
+                raise BridgeError(HTTPStatus.SERVICE_UNAVAILABLE, "metadata_provider_unconfigured", "Video metadata provider is unavailable")
+            try:
+                return refresh_video_sidecar(self.store, video_id, metadata_client=client)
+            except LookupError:
+                raise BridgeError(HTTPStatus.NOT_FOUND, "video_not_found", "YouTube video was not found") from None
+            except requests.RequestException:
+                raise BridgeError(HTTPStatus.BAD_GATEWAY, "metadata_provider_error", "Video metadata provider failed") from None
 
     def _inspect(self, video_id: str) -> dict:
         if self.store.load_item(f"youtube:{video_id}") is None:
@@ -378,8 +395,12 @@ def make_server(
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve(*, store_root: Path, host: str, port: int) -> None:
-    bridge = YouTubeSidecarBridge(MediaWatchStore(store_root))
+def serve(*, store_root: Path | None, host: str, port: int) -> None:
+    bucket = os.environ.get("MEDIA_WATCH_GCS_BUCKET", "").strip()
+    if bucket and (store_root is not None or os.environ.get("MEDIA_WATCH_STORE_ROOT", "").strip()):
+        raise RuntimeError("Configure exactly one authoritative storage backend")
+    store = MediaWatchStore.from_gcs(bucket, os.environ.get("MEDIA_WATCH_STORAGE_PREFIX", "youtube/v1")) if bucket else MediaWatchStore(store_root or _configured_store_root())
+    bridge = YouTubeSidecarBridge(store)
     make_server(bridge=bridge, host=host, port=port).serve_forever()
 
 
@@ -391,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
     serve(
-        store_root=args.store_root or _configured_store_root(),
+        store_root=args.store_root,
         host=args.host,
         port=args.port,
     )

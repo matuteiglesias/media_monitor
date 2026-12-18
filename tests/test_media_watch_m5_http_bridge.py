@@ -359,3 +359,23 @@ def test_summary_artifact_provenance_remains_existing_contract(tmp_path: Path) -
     assert summary["prompt_version"] == PROMPT_VERSION
     assert summary["adapter_version"] == ADAPTER_VERSION
     assert summary["processing_mode"] == PROCESSING_MODE
+
+def test_legacy_websub_refresh_preserves_summary_and_calls_metadata(tmp_path: Path) -> None:
+    youtube = FakeYouTubeClient()
+    summary = FakeSummaryProvider()
+    target = bridge(tmp_path, youtube=youtube, summary=summary)
+    ensure_video(target)
+    old = target.post(SUMMARY_PATH, {"video_id": VIDEO_ID})
+    assert old.status == 200
+    refreshed = target.post("/v1/youtube:refresh", {"video": VIDEO_ID})
+    assert refreshed.status == 200
+    assert refreshed.payload["summary"] == old.payload["summary"]
+    assert youtube.calls == [VIDEO_ID, VIDEO_ID]
+    assert len(summary.calls) == 1
+
+def test_legacy_websub_refresh_rejects_extra_fields(tmp_path: Path) -> None:
+    youtube = FakeYouTubeClient()
+    target = bridge(tmp_path, youtube=youtube)
+    result = target.post("/v1/youtube:refresh", {"video": VIDEO_ID, "derivatives": ["summary"]})
+    assert result.status == 400
+    assert youtube.calls == []

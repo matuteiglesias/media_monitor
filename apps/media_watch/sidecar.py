@@ -116,6 +116,65 @@ def ensure_video_metadata(
     return item, result.state
 
 
+def refresh_video_metadata(
+    store: MediaWatchStore,
+    video_ref: str,
+    *,
+    client: YouTubeDataClient,
+    source_id: str | None = None,
+    observed_at: str | None = None,
+) -> tuple[dict, str]:
+    """Always reacquire official metadata for an existing or new video."""
+    video_id = parse_youtube_video_id(video_ref)
+    detail = client.fetch_video(video_id)
+    source_id = source_id or _source_id_for_channel(store, detail.channel_id)
+    observed = observed_at or utc_now()
+    result = store.ingest(MediaObservation(
+        source_id=source_id,
+        video_id=detail.video_id,
+        title=detail.title,
+        description=detail.description,
+        published_at=detail.published_at,
+        duration_seconds=detail.duration_seconds,
+        view_count=detail.view_count,
+        like_count=detail.like_count,
+        comment_count=detail.comment_count,
+        availability=detail.availability,
+        observed_at=observed,
+    ))
+    source_items = [row for row in store.list_items() if row["source_id"] == source_id]
+    prior_source = store.load_source_state(source_id) or {}
+    store.update_source_state(
+        source_id=source_id,
+        display_name=detail.channel_title,
+        channel_id=detail.channel_id,
+        channel_title=detail.channel_title,
+        uploads_playlist_id=str(prior_source.get("uploads_playlist_id") or "unknown"),
+        observed_at=observed,
+        latest_published_at=max((row["published_at"] for row in source_items), default=detail.published_at),
+        health="healthy",
+        error=None,
+        item_count=len(source_items),
+        api_calls=int(getattr(client, "api_calls", 0)),
+        quota_units_estimated=int(getattr(client, "quota_units_estimated", 0)),
+    )
+    item = store.load_item(f"youtube:{video_id}")
+    assert item is not None
+    return item, result.state
+
+
+def refresh_video_sidecar(
+    store: MediaWatchStore,
+    video_ref: str,
+    *,
+    metadata_client: YouTubeDataClient,
+    source_id: str | None = None,
+    observed_at: str | None = None,
+) -> dict:
+    item, _ = refresh_video_metadata(store, video_ref, client=metadata_client, source_id=source_id, observed_at=observed_at)
+    return build_sidecar(store, item["item_uid"])
+
+
 def _summary_projection(enrichment: MediaEnrichmentStore, item_uid: str) -> dict:
     summaries = enrichment.list_summaries(item_uid)
     attempts = enrichment.list_summary_attempts(item_uid)

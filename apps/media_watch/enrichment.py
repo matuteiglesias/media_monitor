@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
-from pathlib import Path
 from typing import Iterable
 
 import yaml
 
-from .store import MediaWatchStore, _validate, _write_json_atomic, _write_json_once, canonical_json, safe_name, sha256_text
+from .artifacts import json_bytes
+from .store import MediaWatchStore, _validate, canonical_json, safe_name, sha256_text
 
 AVAILABLE_TEXT_STATUSES = {
     "publisher_transcript",
@@ -24,10 +23,14 @@ def fold_text(value: str) -> str:
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
-def _read_rows(directory: Path) -> list[dict]:
-    if not directory.exists():
-        return []
-    return [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
+def _read_rows(store: MediaWatchStore, prefix: str) -> list[dict]:
+    rows = []
+    for key in store.artifacts.list_prefix(prefix):
+        if key.endswith(".json"):
+            row = store.artifacts.read_json(key)
+            if row is not None:
+                rows.append(row)
+    return rows
 
 
 class MediaEnrichmentStore:
@@ -39,28 +42,22 @@ class MediaEnrichmentStore:
 
     def __init__(self, store: MediaWatchStore) -> None:
         self.store = store
-        self.root = store.root
-        self.text_assets_dir = self.root / "text_assets"
-        self.segments_dir = self.root / "segments"
-        self.appearances_dir = self.root / "appearances"
-        self.summaries_dir = self.root / "summaries"
-        self.summary_attempts_dir = self.root / "summary_attempts"
-        self.indexes_dir = self.root / "indexes"
+        self.artifacts = store.artifacts
 
     def list_text_assets(self, item_uid: str | None = None) -> list[dict]:
-        rows = _read_rows(self.text_assets_dir)
+        rows = _read_rows(self.store, "text_assets")
         if item_uid:
             rows = [row for row in rows if row["item_uid"] == item_uid]
         return sorted(rows, key=lambda row: (row["observed_at"], row["text_asset_id"]), reverse=True)
 
     def list_segments(self, item_uid: str | None = None) -> list[dict]:
-        rows = _read_rows(self.segments_dir)
+        rows = _read_rows(self.store, "segments")
         if item_uid:
             rows = [row for row in rows if row["item_uid"] == item_uid]
         return sorted(rows, key=lambda row: (row["item_uid"], row["start_seconds"], row["segment_id"]))
 
     def list_appearances(self, *, item_uid: str | None = None, person_id: str | None = None) -> list[dict]:
-        rows = _read_rows(self.appearances_dir)
+        rows = _read_rows(self.store, "appearances")
         if item_uid:
             rows = [row for row in rows if row["item_uid"] == item_uid]
         if person_id:
@@ -127,17 +124,16 @@ class MediaEnrichmentStore:
             adapter_version=adapter_version,
             processing_mode=processing_mode,
         )
-        path = self.summaries_dir / f"{safe_name(summary_id)}.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        return self.artifacts.read_json(f"summaries/{safe_name(summary_id)}.json")
 
     def list_summaries(self, item_uid: str | None = None) -> list[dict]:
-        rows = _read_rows(self.summaries_dir)
+        rows = _read_rows(self.store, "summaries")
         if item_uid:
             rows = [row for row in rows if row["item_uid"] == item_uid]
         return sorted(rows, key=lambda row: (row["generated_at"], row["summary_id"]), reverse=True)
 
     def list_summary_attempts(self, item_uid: str | None = None) -> list[dict]:
-        rows = _read_rows(self.summary_attempts_dir)
+        rows = _read_rows(self.store, "summary_attempts")
         if item_uid:
             rows = [row for row in rows if row["item_uid"] == item_uid]
         return sorted(rows, key=lambda row: (row["attempted_at"], row["attempt_id"]), reverse=True)
@@ -165,9 +161,10 @@ class MediaEnrichmentStore:
             adapter_version=adapter_version,
             processing_mode=processing_mode,
         )
-        path = self.summaries_dir / f"{safe_name(summary_id)}.json"
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+        key = f"summaries/{safe_name(summary_id)}.json"
+        existing = self.artifacts.read_json(key)
+        if existing is not None:
+            return existing
         payload = {
             "schema_name": "media_summary.v1",
             "schema_status": "experimental",
@@ -183,7 +180,7 @@ class MediaEnrichmentStore:
             "generated_at": generated_at,
         }
         _validate("media_summary.v1.json", payload)
-        _write_json_once(path, payload)
+        self.artifacts.write_once(key, json_bytes(payload))
         return payload
 
     def put_summary_attempt(
@@ -237,7 +234,7 @@ class MediaEnrichmentStore:
             "error_message": error_message,
         }
         _validate("media_summary_attempt.v1.json", payload)
-        _write_json_once(self.summary_attempts_dir / f"{safe_name(attempt_id)}.json", payload)
+        self.artifacts.write_once(f"summary_attempts/{safe_name(attempt_id)}.json", json_bytes(payload))
         return payload
 
     def put_text_asset(
@@ -265,9 +262,10 @@ class MediaEnrichmentStore:
             "generator": generator,
         }
         asset_id = f"media-text:{sha256_text(canonical_json(semantic))[:32]}"
-        path = self.text_assets_dir / f"{safe_name(asset_id)}.json"
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+        key = f"text_assets/{safe_name(asset_id)}.json"
+        existing = self.artifacts.read_json(key)
+        if existing is not None:
+            return existing
         payload = {
             "schema_name": "media_text_asset.v1",
             "schema_status": "experimental",
@@ -283,7 +281,7 @@ class MediaEnrichmentStore:
             "generator": generator,
         }
         _validate("media_text_asset.v1.json", payload)
-        _write_json_once(path, payload)
+        self.artifacts.write_once(key, json_bytes(payload))
         return payload
 
     def put_segment(
@@ -323,7 +321,7 @@ class MediaEnrichmentStore:
             "confidence": confidence,
         }
         _validate("media_segment.v1.json", payload)
-        _write_json_once(self.segments_dir / f"{safe_name(segment_id)}.json", payload)
+        self.artifacts.write_once(f"segments/{safe_name(segment_id)}.json", json_bytes(payload))
         return payload
 
     def ensure_whole_item_segment(self, item: dict) -> dict:
@@ -356,9 +354,10 @@ class MediaEnrichmentStore:
             "matched_alias": matched_alias,
         }
         appearance_id = f"media-appearance:{sha256_text(canonical_json(semantic))[:32]}"
-        path = self.appearances_dir / f"{safe_name(appearance_id)}.json"
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+        key = f"appearances/{safe_name(appearance_id)}.json"
+        existing = self.artifacts.read_json(key)
+        if existing is not None:
+            return existing
         payload = {
             "schema_name": "media_appearance.v1",
             "schema_status": "experimental",
@@ -372,7 +371,7 @@ class MediaEnrichmentStore:
             "observed_at": observed_at,
         }
         _validate("media_appearance.v1.json", payload)
-        _write_json_once(path, payload)
+        self.artifacts.write_once(key, json_bytes(payload))
         return payload
 
     def text_status(self, item_uid: str) -> dict:
@@ -412,7 +411,7 @@ class MediaEnrichmentStore:
             "health.json": {"sources": self.store.list_source_states()},
         }
         for name, payload in indexes.items():
-            _write_json_atomic(self.indexes_dir / name, {"generated_from_store": True, "rows": payload} if isinstance(payload, list) else payload)
+            self.artifacts.replace_atomic(f"indexes/{name}", json_bytes({"generated_from_store": True, "rows": payload} if isinstance(payload, list) else payload))
         return {"index_names": sorted(indexes), "item_count": len(latest), "appearance_count": len(appearances)}
 
 
