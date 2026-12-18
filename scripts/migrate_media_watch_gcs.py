@@ -63,6 +63,15 @@ def choose(key, n, g, source_channels):
         out["last_seen"]=max(x["last_seen"],y["last_seen"])
         validate_record(out)
         return (g if out==y else canonical(out)),"merge_item"
+    if key.startswith("sources/"):
+        if x["source_id"]!=y["source_id"] or x["channel_id"]!=y["channel_id"]:
+            raise ValueError("source identity conflict")
+        out=dict(x if x["last_attempt_at"]>y["last_attempt_at"] else y)
+        for field in ("last_success_at","latest_published_at"):
+            vals=[z.get(field) for z in (x,y) if z.get(field)]
+            out[field]=max(vals) if vals else None
+        validate_record(out)
+        return (g if out==y else canonical(out)),"merge_source"
     raise ValueError("unresolved conflict")
 
 def main():
