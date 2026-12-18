@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .enrichment import MediaEnrichmentStore
+from .artifacts import GCSArtifactStore
 from .store import MediaObservation, MediaWatchStore, _validate, sha256_text, utc_now
 from .summary import DEFAULT_GEMINI_MODEL, GeminiSummaryProvider, ensure_summary
 from .youtube_api import YouTubeDataClient
@@ -95,8 +96,16 @@ def ensure_video_metadata(
             observed_at=observed,
         )
     )
-    source_items = [row for row in store.list_items() if row["source_id"] == source_id]
     prior_source = store.load_source_state(source_id) or {}
+    if isinstance(store.artifacts, GCSArtifactStore):
+        # Avoid a whole-bucket download on each API request. The reconcile lane
+        # owns full population statistics; this request only advances its source.
+        item_count = int(prior_source.get("item_count") or 0) + int(result.state == "first_seen")
+        latest_published = max(filter(None, [prior_source.get("latest_published_at"), detail.published_at]), default=detail.published_at)
+    else:
+        source_items = [row for row in store.list_items() if row["source_id"] == source_id]
+        item_count = len(source_items)
+        latest_published = max((row["published_at"] for row in source_items), default=detail.published_at)
     store.update_source_state(
         source_id=source_id,
         display_name=detail.channel_title,
@@ -104,10 +113,10 @@ def ensure_video_metadata(
         channel_title=detail.channel_title,
         uploads_playlist_id=str(prior_source.get("uploads_playlist_id") or "unknown"),
         observed_at=observed,
-        latest_published_at=max((row["published_at"] for row in source_items), default=detail.published_at),
+        latest_published_at=latest_published,
         health="healthy",
         error=None,
-        item_count=len(source_items),
+        item_count=item_count,
         api_calls=int(getattr(client, "api_calls", 0)),
         quota_units_estimated=int(getattr(client, "quota_units_estimated", 0)),
     )
@@ -142,8 +151,16 @@ def refresh_video_metadata(
         availability=detail.availability,
         observed_at=observed,
     ))
-    source_items = [row for row in store.list_items() if row["source_id"] == source_id]
     prior_source = store.load_source_state(source_id) or {}
+    if isinstance(store.artifacts, GCSArtifactStore):
+        # Avoid a whole-bucket download on each API request. The reconcile lane
+        # owns full population statistics; this request only advances its source.
+        item_count = int(prior_source.get("item_count") or 0) + int(result.state == "first_seen")
+        latest_published = max(filter(None, [prior_source.get("latest_published_at"), detail.published_at]), default=detail.published_at)
+    else:
+        source_items = [row for row in store.list_items() if row["source_id"] == source_id]
+        item_count = len(source_items)
+        latest_published = max((row["published_at"] for row in source_items), default=detail.published_at)
     store.update_source_state(
         source_id=source_id,
         display_name=detail.channel_title,
@@ -151,10 +168,10 @@ def refresh_video_metadata(
         channel_title=detail.channel_title,
         uploads_playlist_id=str(prior_source.get("uploads_playlist_id") or "unknown"),
         observed_at=observed,
-        latest_published_at=max((row["published_at"] for row in source_items), default=detail.published_at),
+        latest_published_at=latest_published,
         health="healthy",
         error=None,
-        item_count=len(source_items),
+        item_count=item_count,
         api_calls=int(getattr(client, "api_calls", 0)),
         quota_units_estimated=int(getattr(client, "quota_units_estimated", 0)),
     )

@@ -135,6 +135,17 @@ class MediaWatchStore:
         return {"title": observation.title, "description": observation.description, "statistics": {"view_count": observation.view_count, "like_count": observation.like_count, "comment_count": observation.comment_count}, "availability": observation.availability}
 
     def ingest(self, observation: MediaObservation) -> ItemResult:
+        if isinstance(self.artifacts, GCSArtifactStore):
+            from google.api_core.exceptions import PreconditionFailed
+            for attempt in range(4):
+                try:
+                    return self._ingest_once(observation)
+                except PreconditionFailed:
+                    if attempt == 3:
+                        raise
+        return self._ingest_once(observation)
+
+    def _ingest_once(self, observation: MediaObservation) -> ItemResult:
         item_uid = observation.item_uid
         existing, item_generation = self._load_item_with_generation(item_uid)
         payload = self._snapshot_payload(observation)
@@ -145,8 +156,18 @@ class MediaWatchStore:
         if new_snapshot:
             snapshot = {"schema_name": "media_metadata_snapshot.v1", "schema_status": "experimental", "snapshot_id": snapshot_id, "item_uid": item_uid, "observed_at": observation.observed_at, **payload, "payload_sha256": payload_sha}
             _validate("media_metadata_snapshot.v1.json", snapshot)
-            self.artifacts.write_once(snapshot_key, json_bytes(snapshot))
+            try:
+                self.artifacts.write_once(snapshot_key, json_bytes(snapshot))
+            except ValueError:
+                prior = self.artifacts.read_json(snapshot_key)
+                if not prior or any(prior.get(k) != v for k, v in snapshot.items() if k != "observed_at"):
+                    raise
+                new_snapshot = False
         item = {"schema_name": "media_item.v1", "schema_status": "experimental", "item_uid": item_uid, "source_id": observation.source_id, "platform": "youtube", "native_id": observation.video_id, "canonical_url": f"https://www.youtube.com/watch?v={observation.video_id}", "title": observation.title, "description": observation.description, "published_at": observation.published_at, "duration_seconds": observation.duration_seconds, "first_seen": existing["first_seen"] if existing else observation.observed_at, "last_seen": observation.observed_at}
+        if existing:
+            item["first_seen"] = min(existing["first_seen"], observation.observed_at)
+            if existing["last_seen"] > observation.observed_at:
+                item = {**existing, "first_seen": item["first_seen"]}
         _validate("media_item.v1.json", item)
         self.artifacts.replace_atomic(self._item_key(item_uid), json_bytes(item), expected_generation=item_generation)
         state = "first_seen" if existing is None else "metadata_mutation" if new_snapshot else "unchanged"
